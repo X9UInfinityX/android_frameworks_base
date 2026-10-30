@@ -1797,6 +1797,17 @@ public final class SystemServer implements Dumpable {
                 t.traceBegin("StartCameraServiceProxy");
                 mSystemServiceManager.startService(CameraServiceProxy.class);
                 t.traceEnd();
+
+                if (SystemProperties.getBoolean("ro.oplus.camera.osense_compat", false)) {
+                    t.traceBegin("StartOplusCameraOsenseService");
+                    try {
+                        mSystemServiceManager.startService(
+                                com.android.server.oplus.OplusCameraOsenseService.class);
+                    } catch (Throwable e) {
+                        Slog.e(TAG, "Failed to start camera OSense compatibility service", e);
+                    }
+                    t.traceEnd();
+                }
             }
 
             t.traceBegin("StartWindowManagerService");
