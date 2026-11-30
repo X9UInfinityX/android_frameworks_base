@@ -329,6 +329,7 @@ import com.android.server.wallpapereffectsgeneration.WallpaperEffectsGenerationM
 import com.android.server.wearable.WearableSensingManagerService;
 import com.android.server.webkit.WebViewUpdateService;
 import com.android.server.wm.ActivityTaskManagerService;
+import com.android.server.wm.OplusAccessControlManagerService;
 import com.android.server.wm.AxSandboxService;
 import com.android.server.wm.GameSpaceService;
 import com.android.server.wm.WindowManagerGlobalLock;
@@ -1064,6 +1065,9 @@ public final class SystemServer implements Dumpable {
             }
             startBootstrapServices(t);
             startCoreServices(t);
+            t.traceBegin("StartOplusSecurityPermissionService");
+            mSystemServiceManager.startService(OplusSecurityPermissionLifecycle.class);
+            t.traceEnd();
             startOtherServices(t);
             startApexServices(t);
             // Only update the timeout after starting all the services so that we use
@@ -1695,6 +1699,13 @@ public final class SystemServer implements Dumpable {
             SQLiteCompatibilityWalFlags.reset();
             t.traceEnd();
 
+            t.traceBegin("StartOplusAccessControlManagerService");
+            OplusAccessControlManagerService oplusAccessControl =
+                    new OplusAccessControlManagerService(context);
+            ServiceManager.addService("oplus_accesscontrol", oplusAccessControl);
+            oplusAccessControl.onSystemReady();
+            t.traceEnd();
+
             if (mPackageManager.hasSystemFeature(PackageManager.FEATURE_NEURAL_PROCESSING_UNIT)
                     && com.android.npumanager.Flags.npumanagerEnabled()) {
                 t.traceBegin("StartNpuManagerService");
@@ -1786,6 +1797,17 @@ public final class SystemServer implements Dumpable {
                 t.traceBegin("StartCameraServiceProxy");
                 mSystemServiceManager.startService(CameraServiceProxy.class);
                 t.traceEnd();
+
+                if (SystemProperties.getBoolean("ro.oplus.camera.osense_compat", false)) {
+                    t.traceBegin("StartOplusCameraOsenseService");
+                    try {
+                        mSystemServiceManager.startService(
+                                com.android.server.oplus.OplusCameraOsenseService.class);
+                    } catch (Throwable e) {
+                        Slog.e(TAG, "Failed to start camera OSense compatibility service", e);
+                    }
+                    t.traceEnd();
+                }
             }
 
             t.traceBegin("StartWindowManagerService");

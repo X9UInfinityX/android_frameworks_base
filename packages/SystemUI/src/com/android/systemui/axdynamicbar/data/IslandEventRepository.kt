@@ -245,7 +245,7 @@ constructor(
         ) { m, lockscreenMediaActive ->
             m?.takeIf { isTypeEnabled("media") || lockscreenMediaActive }
         }
-        
+
         val midGroup =
             combine(
                 activeMediaEventFlow,

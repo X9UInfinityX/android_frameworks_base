@@ -23,13 +23,17 @@ import static com.android.systemui.keyguard.WakefulnessLifecycle.WAKEFULNESS_GOI
 import static java.lang.Integer.max;
 
 import android.annotation.SuppressLint;
+import android.app.AlarmManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.database.ContentObserver;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.hardware.TriggerEvent;
+import android.hardware.TriggerEventListener;
 import android.hardware.display.DisplayManager;
 import android.os.Handler;
 import android.os.PowerManager;
@@ -51,6 +55,7 @@ import com.android.systemui.keyguard.WakefulnessLifecycle;
 import com.android.systemui.scene.shared.flag.SceneContainerFlag;
 import com.android.systemui.statusbar.phone.DozeParameters;
 import com.android.systemui.statusbar.policy.DevicePostureController;
+import com.android.systemui.util.AlarmTimeout;
 import com.android.systemui.util.kotlin.JavaAdapterKt;
 import com.android.systemui.util.sensors.AsyncSensorManager;
 import com.android.systemui.util.settings.SystemSettings;
@@ -80,6 +85,11 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
     protected static final String ACTION_AOD_BRIGHTNESS =
             "com.android.systemui.doze.AOD_BRIGHTNESS";
     protected static final String BRIGHTNESS_BUCKET = "brightness_bucket";
+    private static final String AOD_LOW_BRIGHTNESS = "aod_low_brightness";
+    private static final String AOD_HIGH_BRIGHTNESS = "aod_high_brightness";
+    private static final String AOD_PICKUP_BRIGHTNESS_BOOST = "aod_pickup_brightness_boost";
+    private static final long AOD_PICKUP_BRIGHTNESS_BOOST_TIMEOUT_MS = 7_000;
+    private static final long AOD_PICKUP_BRIGHTNESS_REARM_DELAY_MS = 3_000;
 
     /**
      * Just before the screen times out from user inactivity, DisplayPowerController dims the screen
@@ -92,6 +102,10 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
     private final DozeHost mDozeHost;
     private final Handler mHandler;
     private final SensorManager mSensorManager;
+    private final Sensor mPickupSensor;
+    private final boolean mPickupSensorUsesTrigger;
+    private final Sensor mStationarySensor;
+    private final PowerManager.WakeLock mPickupBrightnessWakeLock;
     private final DisplayManager mDisplayManager;
     private final Optional<Sensor>[] mLightSensorOptional; // light sensors to use per posture
     private final WakefulnessLifecycle mWakefulnessLifecycle;
@@ -101,6 +115,7 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
     private final SystemSettings mSystemSettings;
     private final WallpaperInteractor mWallpaperInteractor;
     private final CoroutineScope mScope;
+    private final ContentObserver mAodBrightnessObserver;
     private Job mWallpaperSupportsAmbientModeJob = null;
     private boolean mWallpaperSupportsAmbientMode;
     private final float[] mSensorToBrightness;
@@ -116,6 +131,29 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
     private boolean mScreenOff = false;
     private int mLastSensorValue = -1;
     private DozeMachine.State mState = DozeMachine.State.UNINITIALIZED;
+    private boolean mPickupBrightnessBoosted;
+    private boolean mPickupSensorRegistered;
+    private boolean mPickupSensorRegisteredAsListener;
+    private boolean mStationarySensorRegistered;
+
+    private final AlarmTimeout mPickupBrightnessBoostTimeout;
+    private final Runnable mPickupSensorRearm = this::requestPickupSensor;
+
+    private final TriggerEventListener mPickupListener = new TriggerEventListener() {
+        @Override
+        public void onTrigger(TriggerEvent event) {
+            mPickupSensorRegistered = false;
+            onPickupGesture();
+        }
+    };
+
+    private final TriggerEventListener mStationaryListener = new TriggerEventListener() {
+        @Override
+        public void onTrigger(TriggerEvent event) {
+            mStationarySensorRegistered = false;
+            finishPickupBrightnessBoost();
+        }
+    };
 
     /**
      * Debug value used for emulating various display brightness buckets:
@@ -141,11 +179,24 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
             SystemSettings systemSettings,
             DisplayManager displayManager,
             WallpaperInteractor wallpaperInteractor,
+            AlarmManager alarmManager,
             @Application CoroutineScope scope
     ) {
         mContext = context;
         mDozeService = service;
         mSensorManager = sensorManager;
+        Sensor pickupSensor = sensorManager.getDefaultSensor(Sensor.TYPE_PICK_UP_GESTURE);
+        if (pickupSensor == null) {
+            pickupSensor = sensorManager.getDefaultSensor(Sensor.TYPE_TILT_DETECTOR);
+        }
+        mPickupSensor = pickupSensor;
+        mPickupSensorUsesTrigger = pickupSensor != null
+                && pickupSensor.getType() == Sensor.TYPE_PICK_UP_GESTURE;
+        mStationarySensor = sensorManager.getDefaultSensor(Sensor.TYPE_STATIONARY_DETECT);
+        mPickupBrightnessWakeLock = context.getSystemService(PowerManager.class)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                        "DozeScreenBrightness:PickupBrightnessBoost");
+        mPickupBrightnessWakeLock.setReferenceCounted(false);
         mDisplayManager = displayManager;
         mLightSensorOptional = lightSensorOptional;
         mDevicePostureController = devicePostureController;
@@ -154,6 +205,8 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
         mDozeParameters = dozeParameters;
         mDozeHost = host;
         mHandler = handler;
+        mPickupBrightnessBoostTimeout = new AlarmTimeout(alarmManager,
+                this::finishPickupBrightnessBoost, "AodPickupBrightnessBoost", mHandler);
         mDozeLog = dozeLog;
         mSystemSettings = systemSettings;
         mWallpaperInteractor = wallpaperInteractor;
@@ -179,6 +232,27 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
         mSensorToWallpaperScrimOpacity = alwaysOnDisplayPolicy.wallpaperDimmingScrimArray;
 
         mDevicePostureController.addCallback(mDevicePostureCallback);
+        mAodBrightnessObserver = new ContentObserver(mHandler) {
+            @Override
+            public void onChange(boolean selfChange) {
+                if (!isPickupBrightnessBoostEnabled()) {
+                    cancelPickupSensor();
+                    finishPickupBrightnessBoost();
+                } else {
+                    requestPickupSensor();
+                }
+                updateBrightnessAndReady(true /* force */);
+            }
+        };
+        mContext.getContentResolver().registerContentObserver(
+                Settings.System.getUriFor(AOD_LOW_BRIGHTNESS), false,
+                mAodBrightnessObserver, UserHandle.USER_ALL);
+        mContext.getContentResolver().registerContentObserver(
+                Settings.System.getUriFor(AOD_HIGH_BRIGHTNESS), false,
+                mAodBrightnessObserver, UserHandle.USER_ALL);
+        mContext.getContentResolver().registerContentObserver(
+                Settings.System.getUriFor(AOD_PICKUP_BRIGHTNESS_BOOST), false,
+                mAodBrightnessObserver, UserHandle.USER_ALL);
     }
 
     @Override
@@ -215,8 +289,10 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
 
     private void onDestroy() {
         stopListeningForWallpaperSupportsAmbientMode();
+        finishPickupBrightnessBoost();
         setLightSensorEnabled(false);
         mDevicePostureController.removeCallback(mDevicePostureCallback);
+        mContext.getContentResolver().unregisterContentObserver(mAodBrightnessObserver);
         if (SceneContainerFlag.isEnabled()) {
             mDozeHost.setAodDimmingScrim(0f);
             mDozeHost.setAodWallpaperDimmingScrim(0f);
@@ -226,6 +302,11 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
     @Override
     public void onSensorChanged(SensorEvent event) {
         TraceUtils.trace(() -> "DozeScreenBrightness.onSensorChanged" + event.values[0], () -> {
+            if (Objects.equals(event.sensor, mPickupSensor)) {
+                cancelPickupSensor();
+                onPickupGesture();
+                return Unit.INSTANCE;
+            }
             if (mRegistered) {
                 mLastSensorValue = (int) event.values[0];
                 updateBrightnessAndReady(false /* force */);
@@ -264,6 +345,99 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
                 mDozeHost.setAodWallpaperDimmingScrim(wallpaperScrimOpacity / 255f);
             }
         }
+    }
+
+    public void onPickupGesture() {
+        if (!isPickupBrightnessBoostEnabled()
+                || mSensorToBrightness.length != 2
+                || !mRegistered
+                || mLastSensorValue != 0) {
+            requestPickupSensor();
+            return;
+        }
+
+        mPickupBrightnessBoosted = true;
+        mPickupBrightnessWakeLock.acquire(AOD_PICKUP_BRIGHTNESS_BOOST_TIMEOUT_MS
+                + AOD_PICKUP_BRIGHTNESS_REARM_DELAY_MS);
+        updateBrightnessAndReady(true /* force */);
+
+        mPickupBrightnessBoostTimeout.schedule(AOD_PICKUP_BRIGHTNESS_BOOST_TIMEOUT_MS,
+                AlarmTimeout.MODE_RESCHEDULE_IF_SCHEDULED);
+        requestStationarySensor();
+    }
+
+    private void finishPickupBrightnessBoost() {
+        mPickupBrightnessBoostTimeout.cancel();
+        cancelStationarySensor();
+        if (mPickupBrightnessWakeLock.isHeld()) {
+            mPickupBrightnessWakeLock.release();
+        }
+        if (mPickupBrightnessBoosted) {
+            mPickupBrightnessBoosted = false;
+            updateBrightnessAndReady(true /* force */);
+        }
+        schedulePickupSensorRearm();
+    }
+
+    private void requestPickupSensor() {
+        mHandler.removeCallbacks(mPickupSensorRearm);
+        if (!isPickupBrightnessBoostEnabled()
+                || !mRegistered
+                || mPickupBrightnessBoosted
+                || mPickupSensor == null
+                || mPickupSensorRegistered) {
+            return;
+        }
+        if (mPickupSensorUsesTrigger) {
+            mPickupSensorRegistered =
+                    mSensorManager.requestTriggerSensor(mPickupListener, mPickupSensor);
+        } else {
+            mPickupSensorRegistered = mSensorManager.registerListener(this, mPickupSensor,
+                    SensorManager.SENSOR_DELAY_NORMAL, mHandler);
+            mPickupSensorRegisteredAsListener = mPickupSensorRegistered;
+        }
+    }
+
+    private void schedulePickupSensorRearm() {
+        mHandler.removeCallbacks(mPickupSensorRearm);
+        if (!isPickupBrightnessBoostEnabled()
+                || !mRegistered
+                || mPickupBrightnessBoosted
+                || mPickupSensor == null
+                || mPickupSensorRegistered) {
+            return;
+        }
+        mHandler.postDelayed(mPickupSensorRearm, AOD_PICKUP_BRIGHTNESS_REARM_DELAY_MS);
+    }
+
+    private void cancelPickupSensor() {
+        mHandler.removeCallbacks(mPickupSensorRearm);
+        if (!mPickupSensorRegistered) {
+            return;
+        }
+        if (mPickupSensorRegisteredAsListener) {
+            mSensorManager.unregisterListener(this, mPickupSensor);
+            mPickupSensorRegisteredAsListener = false;
+        } else {
+            mSensorManager.cancelTriggerSensor(mPickupListener, mPickupSensor);
+        }
+        mPickupSensorRegistered = false;
+    }
+
+    private void requestStationarySensor() {
+        if (mStationarySensor == null || mStationarySensorRegistered) {
+            return;
+        }
+        mStationarySensorRegistered =
+                mSensorManager.requestTriggerSensor(mStationaryListener, mStationarySensor);
+    }
+
+    private void cancelStationarySensor() {
+        if (!mStationarySensorRegistered) {
+            return;
+        }
+        mSensorManager.cancelTriggerSensor(mStationaryListener, mStationarySensor);
+        mStationarySensorRegistered = false;
     }
 
     private boolean lightSensorSupportsCurrentPosture() {
@@ -328,7 +502,33 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
         if (sensorValue < 0 || sensorValue >= mSensorToBrightness.length) {
             return -1;
         }
-        return mSensorToBrightness[sensorValue];
+        int brightnessBucket = sensorValue;
+        if (mSensorToBrightness.length == 2
+                && sensorValue == 0
+                && mPickupBrightnessBoosted
+                && isPickupBrightnessBoostEnabled()) {
+            brightnessBucket = 1;
+        }
+        float brightness = mSensorToBrightness[brightnessBucket];
+        if (mSensorToBrightness.length == 2) {
+            int defaultValue = BrightnessSynchronizer.brightnessFloatToInt(brightness);
+            int value = Settings.System.getIntForUser(
+                    mContext.getContentResolver(),
+                    brightnessBucket == 0 ? AOD_LOW_BRIGHTNESS : AOD_HIGH_BRIGHTNESS,
+                    defaultValue,
+                    UserHandle.USER_CURRENT);
+            brightness = BrightnessSynchronizer.brightnessIntToFloat(
+                    Math.max(1, Math.min(255, value)));
+        }
+        return brightness;
+    }
+
+    private boolean isPickupBrightnessBoostEnabled() {
+        return Settings.System.getIntForUser(
+                mContext.getContentResolver(),
+                AOD_PICKUP_BRIGHTNESS_BOOST,
+                0,
+                UserHandle.USER_CURRENT) != 0;
     }
 
     @Override
@@ -423,10 +623,13 @@ public class DozeScreenBrightness extends BroadcastReceiver implements DozeMachi
             mRegistered = mSensorManager.registerListener(this, getLightSensor(),
                     SensorManager.SENSOR_DELAY_NORMAL, mHandler);
             mLastSensorValue = -1;
+            requestPickupSensor();
         } else if (!enabled && mRegistered) {
             mSensorManager.unregisterListener(this);
             mRegistered = false;
             mLastSensorValue = -1;
+            cancelPickupSensor();
+            finishPickupBrightnessBoost();
             // Sensor is not enabled, hence we use the default brightness and are always ready.
         }
     }

@@ -310,7 +310,7 @@ public final class PlayIntegritySpoofService {
                     mBuildFields.put(key + "_FOR_ATTESTATION", value);
                 }
             }
-            
+
             if (mBuildFields.isEmpty() && mSystemProps.isEmpty()) {
                 mConfigLoaded = false;
                 Log.w(TAG, "PIF config contains no usable fields, ignoring");

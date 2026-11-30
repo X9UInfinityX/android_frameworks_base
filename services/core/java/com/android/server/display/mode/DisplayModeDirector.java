@@ -1272,7 +1272,7 @@ public class DisplayModeDirector {
             float lowestRefreshRate = getMinRefreshRateLocked(displayId);
 
             float minRefreshRate = Settings.System.getFloatForUser(cr,
-                    Settings.System.MIN_REFRESH_RATE, lowestRefreshRate, UserHandle.USER_CURRENT);
+                    Settings.System.MIN_REFRESH_RATE, mDefaultRefreshRate, UserHandle.USER_CURRENT);
             if (Float.isInfinite(minRefreshRate)) {
                 // Infinity means that we want the highest possible refresh rate
                 minRefreshRate = highestRefreshRate;
