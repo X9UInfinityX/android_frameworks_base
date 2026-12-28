@@ -2107,6 +2107,12 @@ public class AppProfiler {
             final long now = SystemClock.uptimeMillis();
             boolean haveNewCpuStats = false;
 
+            if (!MONITOR_CPU_USAGE) {
+                // ProcessCpuThread waits until mLastCpuTime + MONITOR_CPU_MAX_TIME. Left at 0, the
+                // wait turns negative after 74.57 h of uptime and the thread never sleeps again.
+                mLastCpuTime.set(now);
+            }
+
             if (MONITOR_CPU_USAGE
                     && mLastCpuTime.get() < (now - MONITOR_CPU_MIN_TIME)) {
                 mLastCpuTime.set(now);
