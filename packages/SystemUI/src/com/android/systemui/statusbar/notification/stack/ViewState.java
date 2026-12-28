@@ -71,8 +71,13 @@ public class ViewState implements Dumpable {
         if (prev != null) {
             sLayerHandler.removeCallbacks(prev);
         }
-        sPendingLayerChanges.put(view, action);
-        sLayerHandler.postDelayed(action, LAYER_DEBOUNCE_MS);
+        // The action references its own key, so the weak map never frees the entry by itself.
+        final Runnable pending = () -> {
+            sPendingLayerChanges.remove(view);
+            action.run();
+        };
+        sPendingLayerChanges.put(view, pending);
+        sLayerHandler.postDelayed(pending, LAYER_DEBOUNCE_MS);
     }
 
     public ViewState() {
